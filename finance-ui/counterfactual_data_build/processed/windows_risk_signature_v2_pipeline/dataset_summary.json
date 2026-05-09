@@ -1,19 +1,25 @@
 {
-  "total_windows": 3885,
-  "train_windows": 2719,
-  "validation_windows": 583,
-  "test_windows": 583,
+  "total_windows": 3894,
+  "train_windows": 2725,
+  "validation_windows": 584,
+  "test_windows": 585,
   "horizon": 30,
-  "num_assets": 6,
-  "num_context_features": 210,
-  "num_full_condition_features": 219,
+  "num_assets": 5,
+  "num_context_features": 234,
+  "num_full_condition_features": 243,
   "num_risk_signature_targets": 9,
+  "target_price_symbols": [
+    "SPY",
+    "QQQ",
+    "CL",
+    "GC",
+    "ZN"
+  ],
   "target_cols": [
+    "SPY_log_return",
+    "QQQ_log_return",
     "CL_log_return",
     "GC_log_return",
-    "GLD_log_return",
-    "QQQ_log_return",
-    "SPY_log_return",
     "ZN_log_return"
   ],
   "core_risk_score_columns": [

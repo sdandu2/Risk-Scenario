@@ -10,7 +10,7 @@ import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, List, Tuple
 
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 os.environ.setdefault("PYTHONHASHSEED", "31")
@@ -21,10 +21,8 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
-
-# Reproducibility settings
 STANDARD_SEED = 31
 STRICT_DETERMINISM = True
 EPS = 1e-8
@@ -34,39 +32,56 @@ EPS = 1e-8
 class TrainConfig:
     seed: int = STANDARD_SEED
     dataset_name: str = "windows_risk_signature_v2_pipeline"
-    model_name: str = "risk_retrieval_residual_guided_ddpm_pipeline_v7"
+    model_name: str = "risk_retrieval_residual_guided_ddpm_pipeline_v7_1_downside_control"
     batch_size: int = 64
-    epochs: int = 180
-    patience: int = 35
-    learning_rate: float = 1.5e-4
-    weight_decay: float = 4e-4
+    epochs: int = 280
+    patience: int = 60
+    learning_rate: float = 9.0e-5
+    min_learning_rate_ratio: float = 0.08
+    weight_decay: float = 5.0e-4
     gradient_clip_norm: float = 1.0
-    hidden_dim: int = 96
-    condition_bottleneck_dim: int = 96
+    hidden_dim: int = 128
+    condition_bottleneck_dim: int = 128
     time_dim: int = 128
-    num_blocks: int = 3
+    num_blocks: int = 4
     num_heads: int = 4
-    dropout: float = 0.10
+    dropout: float = 0.12
+    ema_decay: float = 0.995
     num_diffusion_steps: int = 300
     beta_start: float = 1e-4
     beta_end: float = 2e-2
     noise_schedule: str = "cosine"
     cosine_s: float = 0.008
-    min_timestep_ratio: float = 0.10
-    max_timestep_ratio: float = 0.90
-    condition_dropout: float = 0.04
-    retrieval_neighbor_count: int = 15
+    min_timestep_ratio: float = 0.06
+    max_timestep_ratio: float = 0.92
+    condition_dropout: float = 0.025
+    risk_condition_dropout: float = 0.10
+    risk_embedding_scale: float = 2.00
+    retrieval_neighbor_count: int = 25
     retrieval_exclude_self: bool = True
+    retrieval_anchor_temperature: float = 0.12
     use_weighted_timestep_loss: bool = True
     low_noise_weight: float = 0.95
     mid_noise_weight: float = 1.00
-    high_noise_weight: float = 1.20
-    x0_loss_weight: float = 0.04
-    risk_loss_max_weight: float = 0.20
-    risk_loss_warmup_epochs: int = 10
-    downside_probability_temperature: float = 0.004
-    eval_noise_draws: int = 5
-    retrieval_anchor_temperature: float = 0.15
+    high_noise_weight: float = 1.25
+    x0_loss_weight: float = 0.10
+    residual_x0_loss_weight: float = 0.05
+    risk_loss_max_weight: float = 0.38
+    risk_loss_warmup_epochs: int = 45
+    risk_aux_loss_max_weight: float = 0.20
+    downside_direct_loss_max_weight: float = 0.85
+    corr_direct_loss_max_weight: float = 0.35
+    drawdown_direct_loss_max_weight: float = 0.25
+    semivol_direct_loss_max_weight: float = 0.20
+    counterfactual_risk_loss_max_weight: float = 0.08
+    risk_gate_low_full_ratio: float = 0.35
+    risk_gate_medium_end_ratio: float = 0.72
+    risk_gate_high_min_weight: float = 0.20
+    downside_probability_temperature: float = 0.0025
+    use_stress_oversampling: bool = True
+    stress_oversample_strength: float = 2.75
+    stress_weight_clip: float = 6.0
+    eval_noise_draws: int = 7
     num_workers: int = 0
     strict_determinism: bool = STRICT_DETERMINISM
 
@@ -85,8 +100,21 @@ RISK_SIGNATURE_COLUMNS = [
     "target_avg_abs_correlation",
 ]
 
+CONTROL_LOSS_WEIGHTS = {
+    "target_realized_vol": 2.50,
+    "target_downside_semivol": 3.50,
+    "target_max_drawdown_abs": 4.00,
+    "target_q01_return": 1.75,
+    "target_q05_return": 1.75,
+    "target_q95_return": 1.25,
+    "target_q99_return": 1.25,
+    "target_downside_probability": 10.00,
+    "target_avg_abs_correlation": 5.00,
+}
 
-# Project paths
+RISK_INDEX = {name: idx for idx, name in enumerate(RISK_SIGNATURE_COLUMNS)}
+
+
 def find_project_root() -> Path:
     cwd = Path.cwd()
 
@@ -130,15 +158,16 @@ CONFIG_PATH = TABLES_DIR / f"{CONFIG.model_name}_model_config.json"
 HISTORY_PATH = TABLES_DIR / f"{CONFIG.model_name}_training_history.csv"
 FINAL_METRICS_PATH = TABLES_DIR / f"{CONFIG.model_name}_final_metrics.csv"
 RETRIEVAL_FEATURE_STATS_PATH = TABLES_DIR / f"{CONFIG.model_name}_retrieval_feature_stats.json"
+STRESS_SAMPLING_STATS_PATH = TABLES_DIR / f"{CONFIG.model_name}_stress_sampling_stats.json"
 SUMMARY_PATH = REPORTS_DIR / f"{CONFIG.model_name}_training_summary.txt"
 MANIFEST_PATH = MANIFEST_DIR / f"{CONFIG.model_name}_reproducibility_manifest.json"
 LOSS_FIGURE_PATH = FIGURES_DIR / f"{CONFIG.model_name}_loss_components.png"
 DENOISING_FIGURE_PATH = FIGURES_DIR / f"{CONFIG.model_name}_denoising_mse.png"
 CONTROL_FIGURE_PATH = FIGURES_DIR / f"{CONFIG.model_name}_risk_control_mse.png"
 FINAL_METRICS_FIGURE_PATH = FIGURES_DIR / f"{CONFIG.model_name}_final_metrics.png"
+RISK_COMPONENT_FIGURE_PATH = FIGURES_DIR / f"{CONFIG.model_name}_risk_component_mse.png"
 
 
-# Reproducibility helpers
 def set_seed(seed: int = STANDARD_SEED) -> None:
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
@@ -208,7 +237,6 @@ def package_versions() -> Dict[str, str]:
     }
 
 
-# Data loading
 def load_array(path: Path, label: str) -> np.ndarray:
     if not path.exists():
         raise FileNotFoundError(f"Missing {label}: {path}")
@@ -234,6 +262,25 @@ def save_json(path: Path, payload: dict) -> None:
         json.dump(payload, file, indent=2)
 
 
+def first_existing(paths: List[Path]) -> Path:
+    for path in paths:
+        if path.exists():
+            return path
+
+    raise FileNotFoundError("None of the expected files exists: " + ", ".join(str(path) for path in paths))
+
+
+def load_risk_array(split_name: str) -> np.ndarray:
+    path = first_existing(
+        [
+            WINDOWS_DIR / f"risk_signature_{split_name}_scaled.npy",
+            WINDOWS_DIR / f"risk_signature_{split_name}.npy",
+            WINDOWS_DIR / f"risk_signature_{split_name}_transformed.npy",
+        ]
+    )
+    return load_array(path, f"risk_signature_{split_name}")
+
+
 def load_dataset() -> Tuple[np.ndarray, ...]:
     X_train = load_array(WINDOWS_DIR / "X_train.npy", "X_train")
     C_train = load_array(WINDOWS_DIR / "C_train.npy", "C_train")
@@ -241,16 +288,15 @@ def load_dataset() -> Tuple[np.ndarray, ...]:
     C_val = load_array(WINDOWS_DIR / "C_val.npy", "C_val")
     X_test = load_array(WINDOWS_DIR / "X_test.npy", "X_test")
     C_test = load_array(WINDOWS_DIR / "C_test.npy", "C_test")
-    risk_train_scaled = load_array(WINDOWS_DIR / "risk_signature_train_scaled.npy", "risk_signature_train_scaled")
-    risk_val_scaled = load_array(WINDOWS_DIR / "risk_signature_val_scaled.npy", "risk_signature_val_scaled")
-    risk_test_scaled = load_array(WINDOWS_DIR / "risk_signature_test_scaled.npy", "risk_signature_test_scaled")
+    risk_train_scaled = load_risk_array("train")
+    risk_val_scaled = load_risk_array("val")
+    risk_test_scaled = load_risk_array("test")
     scalers = load_json(WINDOWS_DIR / "scalers.json", "scalers")
     risk_metadata = load_json(WINDOWS_DIR / "risk_signature_metadata.json", "risk signature metadata")
     dataset_summary = load_json(WINDOWS_DIR / "dataset_summary.json", "dataset summary") if (WINDOWS_DIR / "dataset_summary.json").exists() else {}
     return X_train, C_train, X_val, C_val, X_test, C_test, risk_train_scaled, risk_val_scaled, risk_test_scaled, scalers, risk_metadata, dataset_summary
 
 
-# Retrieval features
 def nearest_indices(train_features: np.ndarray, query_features: np.ndarray, k: int, exclude_self: bool = False, batch_size: int = 128) -> np.ndarray:
     train = np.nan_to_num(train_features.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     query = np.nan_to_num(query_features.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
@@ -288,9 +334,9 @@ def nearest_indices(train_features: np.ndarray, query_features: np.ndarray, k: i
 def compute_retrieval_features_for_indices(X_train: np.ndarray, risk_train_scaled: np.ndarray, neighbor_indices: np.ndarray) -> np.ndarray:
     windows = X_train[neighbor_indices]
     risks = risk_train_scaled[neighbor_indices]
-    terminal_returns = windows.sum(axis=2)
-    daily_mean = windows.mean(axis=2)
-    daily_std = windows.std(axis=2)
+    terminal_returns = windows.sum(axis=1)
+    daily_mean = windows.mean(axis=1)
+    daily_std = windows.std(axis=1)
     risk_mean = risks.mean(axis=1)
     risk_std = risks.std(axis=1)
     terminal_mean = terminal_returns.mean(axis=1)
@@ -313,12 +359,7 @@ def build_retrieval_features(X_train: np.ndarray, risk_train_scaled: np.ndarray,
     return features, neighbors
 
 
-def compute_retrieval_anchor_paths(
-    X_train: np.ndarray,
-    risk_train_scaled: np.ndarray,
-    risk_query_scaled: np.ndarray,
-    neighbor_indices: np.ndarray,
-) -> np.ndarray:
+def compute_retrieval_anchor_paths(X_train: np.ndarray, risk_train_scaled: np.ndarray, risk_query_scaled: np.ndarray, neighbor_indices: np.ndarray) -> np.ndarray:
     neighbor_risks = risk_train_scaled[neighbor_indices]
     risk_diffs = neighbor_risks - risk_query_scaled[:, None, :]
     distances = np.mean(risk_diffs * risk_diffs, axis=2)
@@ -341,6 +382,7 @@ def standardize_retrieval_features(train_features: np.ndarray, *other_features: 
             "retrieval_feature_mean": mean.reshape(-1).tolist(),
             "retrieval_feature_std": std.reshape(-1).tolist(),
             "retrieval_neighbor_count": CONFIG.retrieval_neighbor_count,
+            "retrieval_anchor_temperature": CONFIG.retrieval_anchor_temperature,
             "retrieval_feature_description": [
                 "neighbor_risk_signature_mean_9",
                 "neighbor_risk_signature_std_9",
@@ -363,6 +405,45 @@ def augment_conditions(C: np.ndarray, retrieval_features: np.ndarray) -> np.ndar
     return np.concatenate([C.astype(np.float32), retrieval_features.astype(np.float32)], axis=1).astype(np.float32)
 
 
+def compute_stress_sample_weights(risk_scaled: np.ndarray) -> np.ndarray:
+    hard_components = {
+        "target_downside_probability": 2.75,
+        "target_avg_abs_correlation": 1.75,
+        "target_max_drawdown_abs": 1.50,
+        "target_downside_semivol": 1.25,
+        "target_realized_vol": 1.00,
+    }
+    score = np.zeros(risk_scaled.shape[0], dtype=np.float32)
+
+    for column, weight in hard_components.items():
+        idx = RISK_INDEX[column]
+        score += float(weight) * np.maximum(risk_scaled[:, idx], 0.0)
+
+    q50 = float(np.quantile(score, 0.50))
+    q95 = float(np.quantile(score, 0.95))
+    scale = max(q95 - q50, 1e-6)
+    normalized = np.clip((score - q50) / scale, 0.0, 2.0)
+    weights = 1.0 + CONFIG.stress_oversample_strength * normalized
+    weights = np.clip(weights, 1.0, CONFIG.stress_weight_clip).astype(np.float32)
+
+    save_json(
+        STRESS_SAMPLING_STATS_PATH,
+        {
+            "enabled": bool(CONFIG.use_stress_oversampling),
+            "score_min": float(score.min()),
+            "score_mean": float(score.mean()),
+            "score_median": float(np.median(score)),
+            "score_q90": float(np.quantile(score, 0.90)),
+            "score_q95": float(q95),
+            "weight_min": float(weights.min()),
+            "weight_mean": float(weights.mean()),
+            "weight_max": float(weights.max()),
+            "hard_components": hard_components,
+        },
+    )
+    return weights
+
+
 class RiskRetrievalDataset(Dataset):
     def __init__(self, X: np.ndarray, C: np.ndarray, target_risk_scaled: np.ndarray, retrieval_anchor: np.ndarray):
         self.X = torch.tensor(X, dtype=torch.float32)
@@ -377,7 +458,6 @@ class RiskRetrievalDataset(Dataset):
         return self.X[index], self.C[index], self.target_risk_scaled[index], self.retrieval_anchor[index]
 
 
-# Diffusion schedule
 def cosine_betas(num_steps: int, beta_start: float, cosine_s: float, device: str) -> torch.Tensor:
     steps = torch.arange(num_steps + 1, dtype=torch.float32, device=device)
     x = steps / num_steps
@@ -428,8 +508,23 @@ class DiffusionScheduler:
         weights = torch.where(ratios >= 0.66, torch.full_like(weights, CONFIG.high_noise_weight), weights)
         return weights
 
+    def risk_gate_weights(self, t: torch.Tensor) -> torch.Tensor:
+        ratios = t.float() / max(float(self.num_steps - 1), 1.0)
+        low_end = CONFIG.risk_gate_low_full_ratio
+        medium_end = CONFIG.risk_gate_medium_end_ratio
+        high_min = CONFIG.risk_gate_high_min_weight
+        weights = torch.ones_like(ratios)
+        medium_mask = (ratios > low_end) & (ratios <= medium_end)
+        high_mask = ratios > medium_end
 
-# Model definition
+        if medium_mask.any():
+            frac = (ratios[medium_mask] - low_end) / max(medium_end - low_end, EPS)
+            weights[medium_mask] = 1.0 - frac * (1.0 - high_min)
+
+        weights[high_mask] = high_min
+        return weights.clamp(min=high_min, max=1.0)
+
+
 def timestep_embedding(t: torch.Tensor, dim: int) -> torch.Tensor:
     half_dim = dim // 2
     exponent = -math.log(10000.0) * torch.arange(half_dim, device=t.device, dtype=torch.float32) / max(half_dim - 1, 1)
@@ -499,6 +594,7 @@ class RiskRetrievalResidualGuidedDDPMv7(nn.Module):
         dropout: float,
         risk_dim: int,
         retrieval_dim: int,
+        risk_embedding_scale: float | None = None,
     ):
         super().__init__()
         self.input_dim = input_dim
@@ -509,7 +605,7 @@ class RiskRetrievalResidualGuidedDDPMv7(nn.Module):
         self.time_dim = time_dim
         self.risk_dim = risk_dim
         self.retrieval_dim = retrieval_dim
-
+        self.risk_embedding_scale = CONFIG.risk_embedding_scale if risk_embedding_scale is None else float(risk_embedding_scale)
         self.input_projection = nn.Linear(input_dim, hidden_dim)
         self.position_embedding = nn.Parameter(torch.zeros(1, seq_len, hidden_dim))
         self.time_mlp = nn.Sequential(
@@ -524,35 +620,62 @@ class RiskRetrievalResidualGuidedDDPMv7(nn.Module):
             hidden_dim=hidden_dim,
             dropout=dropout,
         )
+        self.risk_mlp = nn.Sequential(
+            nn.LayerNorm(risk_dim),
+            nn.Linear(risk_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.risk_block_projections = nn.ModuleList([nn.Linear(hidden_dim, hidden_dim) for _ in range(num_blocks)])
         self.blocks = nn.ModuleList(
             [ResidualTransformerBlock(hidden_dim=hidden_dim, num_heads=num_heads, dropout=dropout) for _ in range(num_blocks)]
         )
         self.output_norm = nn.LayerNorm(hidden_dim)
         self.output_projection = nn.Linear(hidden_dim, input_dim)
-
+        self.risk_head = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, risk_dim),
+        )
         nn.init.normal_(self.position_embedding, mean=0.0, std=0.02)
 
-    def forward(self, x_t: torch.Tensor, condition: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+    def forward(self, x_t: torch.Tensor, condition: torch.Tensor, target_risk: torch.Tensor, t: torch.Tensor, return_aux: bool = False):
         x = self.input_projection(x_t)
         x = x + self.position_embedding[:, : x.shape[1], :]
         time_emb = self.time_mlp(timestep_embedding(t, self.time_dim)).unsqueeze(1)
         condition_emb = self.condition_bottleneck(condition).unsqueeze(1)
-        x = x + time_emb + condition_emb
+        risk_emb = self.risk_mlp(target_risk) * self.risk_embedding_scale
+        x = x + time_emb + condition_emb + risk_emb.unsqueeze(1)
 
-        for block in self.blocks:
-            x = block(x)
+        for block, risk_projection in zip(self.blocks, self.risk_block_projections):
+            block_risk_emb = risk_projection(risk_emb).unsqueeze(1)
+            x = block(x + block_risk_emb)
 
-        return self.output_projection(self.output_norm(x))
+        hidden = self.output_norm(x)
+        noise = self.output_projection(hidden)
+
+        if return_aux:
+            risk_pred = self.risk_head(hidden.mean(dim=1))
+            return noise, risk_pred
+
+        return noise
 
 
-# Differentiable risk controls
 def torch_unscale_returns(x_scaled: torch.Tensor, return_mean: torch.Tensor, return_scale: torch.Tensor) -> torch.Tensor:
     return x_scaled * return_scale.view(1, 1, -1) + return_mean.view(1, 1, -1)
 
 
 def torch_avg_abs_corr(window: torch.Tensor) -> torch.Tensor:
+    batch_size, seq_len, num_assets = window.shape
+
+    if num_assets < 2:
+        return torch.zeros(batch_size, dtype=window.dtype, device=window.device)
+
     centered = window - window.mean(dim=1, keepdim=True)
-    cov = torch.matmul(centered.transpose(1, 2), centered) / max(window.shape[1] - 1, 1)
+    cov = torch.matmul(centered.transpose(1, 2), centered) / max(seq_len - 1, 1)
     std = torch.sqrt(torch.diagonal(cov, dim1=1, dim2=2).clamp_min(EPS))
     corr = cov / (std.unsqueeze(2) * std.unsqueeze(1)).clamp_min(EPS)
     corr = torch.nan_to_num(corr, nan=0.0, posinf=0.0, neginf=0.0)
@@ -560,20 +683,35 @@ def torch_avg_abs_corr(window: torch.Tensor) -> torch.Tensor:
     return corr[:, mask].abs().mean(dim=1)
 
 
-def torch_risk_signature_raw(x_unscaled: torch.Tensor, downside_temperature: float) -> torch.Tensor:
+def torch_soft_downside_probability_multi_temperature(flat: torch.Tensor) -> torch.Tensor:
+    base = CONFIG.downside_probability_temperature
+    probabilities = []
+
+    for temperature in [base * 0.5, base, base * 2.0]:
+        probabilities.append(torch.sigmoid(-flat / max(temperature, 1e-5)).mean(dim=1))
+
+    return torch.stack(probabilities, dim=1).mean(dim=1)
+
+
+def torch_risk_signature_raw(x_unscaled: torch.Tensor, downside_mode: str = "soft") -> torch.Tensor:
     flat = x_unscaled.reshape(x_unscaled.shape[0], -1)
-    realized_vol = flat.std(dim=1, unbiased=False)
     downside = torch.minimum(flat, torch.zeros_like(flat))
-    downside_semivol = torch.sqrt(torch.mean(downside * downside, dim=1).clamp_min(EPS))
     cumulative = torch.cumsum(x_unscaled, dim=1)
     running_peak = torch.cummax(cumulative, dim=1).values
     drawdown = cumulative - running_peak
+    realized_vol = flat.std(dim=1, unbiased=False)
+    downside_semivol = torch.sqrt(torch.mean(downside * downside, dim=1).clamp_min(EPS))
     max_drawdown_abs = torch.abs(torch.amin(drawdown, dim=(1, 2)))
     q01 = torch.quantile(flat, 0.01, dim=1)
     q05 = torch.quantile(flat, 0.05, dim=1)
     q95 = torch.quantile(flat, 0.95, dim=1)
     q99 = torch.quantile(flat, 0.99, dim=1)
-    downside_probability = torch.sigmoid(-flat / downside_temperature).mean(dim=1)
+
+    if downside_mode == "hard":
+        downside_probability = (flat < 0.0).float().mean(dim=1)
+    else:
+        downside_probability = torch_soft_downside_probability_multi_temperature(flat)
+
     avg_abs_correlation = torch_avg_abs_corr(x_unscaled)
     return torch.stack(
         [
@@ -613,18 +751,36 @@ def torch_standardized_risk(raw_risk: torch.Tensor, risk_mean: torch.Tensor, ris
     return (transformed - risk_mean.view(1, -1)) / risk_std.view(1, -1).clamp_min(EPS)
 
 
-def risk_control_loss(
+def risk_control_metrics(
     x0_pred_scaled: torch.Tensor,
     target_risk_scaled: torch.Tensor,
     return_mean: torch.Tensor,
     return_scale: torch.Tensor,
     risk_mean: torch.Tensor,
     risk_std: torch.Tensor,
-) -> torch.Tensor:
+    gate_weights: torch.Tensor | None = None,
+    downside_mode: str = "soft",
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     x_unscaled = torch_unscale_returns(x0_pred_scaled, return_mean, return_scale)
-    raw_risk = torch_risk_signature_raw(x_unscaled, CONFIG.downside_probability_temperature)
+    raw_risk = torch_risk_signature_raw(x_unscaled, downside_mode=downside_mode)
     predicted_risk_scaled = torch_standardized_risk(raw_risk, risk_mean, risk_std)
-    return F.mse_loss(predicted_risk_scaled, target_risk_scaled)
+    component_errors = (predicted_risk_scaled - target_risk_scaled) ** 2
+    component_weights = torch.tensor(
+        [CONTROL_LOSS_WEIGHTS[column] for column in RISK_SIGNATURE_COLUMNS],
+        dtype=torch.float32,
+        device=x0_pred_scaled.device,
+    ).view(1, -1)
+    per_sample_unweighted = component_errors.mean(dim=1)
+    per_sample_weighted = (component_errors * component_weights).mean(dim=1)
+
+    if gate_weights is not None:
+        per_sample_weighted = per_sample_weighted * gate_weights
+        per_sample_unweighted = per_sample_unweighted * gate_weights
+
+    weighted_loss = per_sample_weighted.mean()
+    unweighted_loss = per_sample_unweighted.mean()
+    component_mse = component_errors.mean(dim=0)
+    return weighted_loss, unweighted_loss, component_mse, predicted_risk_scaled
 
 
 def maybe_dropout_condition(condition: torch.Tensor, dropout_rate: float, generator: torch.Generator) -> torch.Tensor:
@@ -635,21 +791,75 @@ def maybe_dropout_condition(condition: torch.Tensor, dropout_rate: float, genera
     return condition * keep_mask.float()
 
 
-def per_sample_mse(predicted_noise: torch.Tensor, true_noise: torch.Tensor) -> torch.Tensor:
-    return F.mse_loss(predicted_noise, true_noise, reduction="none").mean(dim=(1, 2))
+def maybe_dropout_risk(target_risk: torch.Tensor, dropout_rate: float, generator: torch.Generator) -> torch.Tensor:
+    if dropout_rate <= 0.0:
+        return target_risk
+
+    keep_mask = torch.rand((target_risk.shape[0], 1), device=target_risk.device, generator=generator) > dropout_rate
+    return target_risk * keep_mask.float()
+
+
+def per_sample_mse(predicted: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    return F.mse_loss(predicted, target, reduction="none").mean(dim=(1, 2))
+
+
+def current_linear_weight(epoch: int, max_weight: float, warmup_epochs: int) -> float:
+    if warmup_epochs <= 0:
+        return max_weight
+
+    ratio = min(max(epoch / warmup_epochs, 0.0), 1.0)
+    return max_weight * ratio
 
 
 def current_risk_weight(epoch: int) -> float:
-    if CONFIG.risk_loss_warmup_epochs <= 0:
-        return CONFIG.risk_loss_max_weight
-
-    ratio = min(max(epoch / CONFIG.risk_loss_warmup_epochs, 0.0), 1.0)
-    return CONFIG.risk_loss_max_weight * ratio
+    return current_linear_weight(epoch, CONFIG.risk_loss_max_weight, CONFIG.risk_loss_warmup_epochs)
 
 
-# Training and evaluation
+def copy_model(model: nn.Module) -> nn.Module:
+    ema_model = RiskRetrievalResidualGuidedDDPMv7(
+        input_dim=model.input_dim,
+        condition_dim=model.condition_dim,
+        seq_len=model.seq_len,
+        hidden_dim=model.hidden_dim,
+        condition_bottleneck_dim=model.condition_bottleneck_dim,
+        time_dim=model.time_dim,
+        num_blocks=len(model.blocks),
+        num_heads=CONFIG.num_heads,
+        dropout=CONFIG.dropout,
+        risk_dim=model.risk_dim,
+        retrieval_dim=model.retrieval_dim,
+        risk_embedding_scale=model.risk_embedding_scale,
+    ).to(next(model.parameters()).device)
+    ema_model.load_state_dict(model.state_dict())
+    ema_model.eval()
+    return ema_model
+
+
+def update_ema_model(ema_model: nn.Module, model: nn.Module, decay: float) -> None:
+    with torch.no_grad():
+        for ema_param, param in zip(ema_model.parameters(), model.parameters()):
+            ema_param.data.mul_(decay).add_(param.data, alpha=1.0 - decay)
+
+        for ema_buffer, buffer in zip(ema_model.buffers(), model.buffers()):
+            ema_buffer.copy_(buffer)
+
+
+def direct_component_losses(predicted_risk_scaled: torch.Tensor, target_risk_scaled: torch.Tensor) -> Dict[str, torch.Tensor]:
+    downside_idx = RISK_INDEX["target_downside_probability"]
+    corr_idx = RISK_INDEX["target_avg_abs_correlation"]
+    drawdown_idx = RISK_INDEX["target_max_drawdown_abs"]
+    semivol_idx = RISK_INDEX["target_downside_semivol"]
+    return {
+        "downside_direct_mse": F.mse_loss(predicted_risk_scaled[:, downside_idx], target_risk_scaled[:, downside_idx]),
+        "corr_direct_mse": F.mse_loss(predicted_risk_scaled[:, corr_idx], target_risk_scaled[:, corr_idx]),
+        "drawdown_direct_mse": F.mse_loss(predicted_risk_scaled[:, drawdown_idx], target_risk_scaled[:, drawdown_idx]),
+        "semivol_direct_mse": F.mse_loss(predicted_risk_scaled[:, semivol_idx], target_risk_scaled[:, semivol_idx]),
+    }
+
+
 def train_one_epoch(
     model: nn.Module,
+    ema_model: nn.Module,
     loader: DataLoader,
     scheduler: DiffusionScheduler,
     optimizer: torch.optim.Optimizer,
@@ -664,12 +874,29 @@ def train_one_epoch(
         "weighted_denoising_loss": 0.0,
         "raw_denoising_mse": 0.0,
         "x0_mse": 0.0,
+        "residual_x0_mse": 0.0,
         "retrieval_anchor_mse": 0.0,
+        "weighted_risk_control_mse": 0.0,
+        "soft_risk_control_mse": 0.0,
+        "hard_risk_control_mse": 0.0,
         "risk_control_mse": 0.0,
+        "risk_aux_mse": 0.0,
+        "downside_direct_mse": 0.0,
+        "corr_direct_mse": 0.0,
+        "drawdown_direct_mse": 0.0,
+        "semivol_direct_mse": 0.0,
+        "counterfactual_risk_mse": 0.0,
         "zero_noise_baseline_mse": 0.0,
     }
+    component_totals = np.zeros(len(RISK_SIGNATURE_COLUMNS), dtype=np.float64)
     total_count = 0
     risk_weight = current_risk_weight(epoch)
+    aux_weight = current_linear_weight(epoch, CONFIG.risk_aux_loss_max_weight, CONFIG.risk_loss_warmup_epochs)
+    downside_weight = current_linear_weight(epoch, CONFIG.downside_direct_loss_max_weight, CONFIG.risk_loss_warmup_epochs)
+    corr_weight = current_linear_weight(epoch, CONFIG.corr_direct_loss_max_weight, CONFIG.risk_loss_warmup_epochs)
+    drawdown_weight = current_linear_weight(epoch, CONFIG.drawdown_direct_loss_max_weight, CONFIG.risk_loss_warmup_epochs)
+    semivol_weight = current_linear_weight(epoch, CONFIG.semivol_direct_loss_max_weight, CONFIG.risk_loss_warmup_epochs)
+    counterfactual_weight = current_linear_weight(epoch, CONFIG.counterfactual_risk_loss_max_weight, CONFIG.risk_loss_warmup_epochs)
 
     for x0, condition, target_risk, retrieval_anchor in loader:
         x0 = x0.to(device)
@@ -682,41 +909,106 @@ def train_one_epoch(
         true_noise = torch.randn(residual_x0.shape, dtype=torch.float32, device=device, generator=generator)
         x_t = scheduler.add_noise(residual_x0, true_noise, t)
         condition_used = maybe_dropout_condition(condition, CONFIG.condition_dropout, generator)
-        predicted_noise = model(x_t, condition_used, t)
+        risk_used = maybe_dropout_risk(target_risk, CONFIG.risk_condition_dropout, generator)
+        predicted_noise, risk_aux_pred = model(x_t, condition_used, risk_used, t, return_aux=True)
         residual_pred = scheduler.estimate_x0(x_t, predicted_noise, t)
         x0_pred = retrieval_anchor + residual_pred
         raw_mse = per_sample_mse(predicted_noise, true_noise)
         denoising_loss = (raw_mse * scheduler.timestep_weights(t)).mean() if CONFIG.use_weighted_timestep_loss else raw_mse.mean()
         x0_mse = F.mse_loss(x0_pred, x0)
+        residual_x0_mse = F.mse_loss(residual_pred, residual_x0)
         anchor_mse = F.mse_loss(retrieval_anchor, x0)
-        risk_mse = risk_control_loss(
+        risk_aux_mse = F.mse_loss(risk_aux_pred, target_risk)
+        risk_gate = scheduler.risk_gate_weights(t)
+        weighted_risk_mse, soft_risk_mse, soft_component_mse, soft_predicted_risk = risk_control_metrics(
             x0_pred_scaled=x0_pred,
             target_risk_scaled=target_risk,
             return_mean=tensors["return_mean"],
             return_scale=tensors["return_scale"],
             risk_mean=tensors["risk_mean"],
             risk_std=tensors["risk_std"],
+            gate_weights=risk_gate,
+            downside_mode="soft",
         )
-        loss = denoising_loss + CONFIG.x0_loss_weight * x0_mse + risk_weight * risk_mse
+        _, hard_risk_mse, hard_component_mse, _ = risk_control_metrics(
+            x0_pred_scaled=x0_pred,
+            target_risk_scaled=target_risk,
+            return_mean=tensors["return_mean"],
+            return_scale=tensors["return_scale"],
+            risk_mean=tensors["risk_mean"],
+            risk_std=tensors["risk_std"],
+            gate_weights=None,
+            downside_mode="hard",
+        )
+        direct_losses = direct_component_losses(soft_predicted_risk, target_risk)
+        counterfactual_risk_mse = torch.zeros((), dtype=torch.float32, device=device)
+
+        if counterfactual_weight > 0.0 and batch_size > 1:
+            shifted_risk = torch.roll(target_risk, shifts=1, dims=0)
+            shifted_noise = model(x_t, condition_used, shifted_risk, t, return_aux=False)
+            shifted_residual = scheduler.estimate_x0(x_t, shifted_noise, t)
+            shifted_x0_pred = retrieval_anchor + shifted_residual
+            counterfactual_risk_mse, _, _, _ = risk_control_metrics(
+                x0_pred_scaled=shifted_x0_pred,
+                target_risk_scaled=shifted_risk,
+                return_mean=tensors["return_mean"],
+                return_scale=tensors["return_scale"],
+                risk_mean=tensors["risk_mean"],
+                risk_std=tensors["risk_std"],
+                gate_weights=risk_gate,
+                downside_mode="soft",
+            )
+
+        loss = (
+            denoising_loss
+            + CONFIG.x0_loss_weight * x0_mse
+            + CONFIG.residual_x0_loss_weight * residual_x0_mse
+            + risk_weight * weighted_risk_mse
+            + aux_weight * risk_aux_mse
+            + downside_weight * direct_losses["downside_direct_mse"]
+            + corr_weight * direct_losses["corr_direct_mse"]
+            + drawdown_weight * direct_losses["drawdown_direct_mse"]
+            + semivol_weight * direct_losses["semivol_direct_mse"]
+            + counterfactual_weight * counterfactual_risk_mse
+        )
         baseline_mse = per_sample_mse(torch.zeros_like(true_noise), true_noise)
 
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         nn.utils.clip_grad_norm_(model.parameters(), CONFIG.gradient_clip_norm)
         optimizer.step()
+        update_ema_model(ema_model, model, CONFIG.ema_decay)
 
         totals["total_loss"] += float(loss.item()) * batch_size
         totals["weighted_denoising_loss"] += float(denoising_loss.item()) * batch_size
         totals["raw_denoising_mse"] += float(raw_mse.sum().item())
         totals["x0_mse"] += float(x0_mse.item()) * batch_size
+        totals["residual_x0_mse"] += float(residual_x0_mse.item()) * batch_size
         totals["retrieval_anchor_mse"] += float(anchor_mse.item()) * batch_size
-        totals["risk_control_mse"] += float(risk_mse.item()) * batch_size
+        totals["weighted_risk_control_mse"] += float(weighted_risk_mse.item()) * batch_size
+        totals["soft_risk_control_mse"] += float(soft_risk_mse.item()) * batch_size
+        totals["hard_risk_control_mse"] += float(hard_risk_mse.item()) * batch_size
+        totals["risk_control_mse"] += float(hard_risk_mse.item()) * batch_size
+        totals["risk_aux_mse"] += float(risk_aux_mse.item()) * batch_size
+        totals["downside_direct_mse"] += float(direct_losses["downside_direct_mse"].item()) * batch_size
+        totals["corr_direct_mse"] += float(direct_losses["corr_direct_mse"].item()) * batch_size
+        totals["drawdown_direct_mse"] += float(direct_losses["drawdown_direct_mse"].item()) * batch_size
+        totals["semivol_direct_mse"] += float(direct_losses["semivol_direct_mse"].item()) * batch_size
+        totals["counterfactual_risk_mse"] += float(counterfactual_risk_mse.item()) * batch_size
         totals["zero_noise_baseline_mse"] += float(baseline_mse.sum().item())
+        component_totals += hard_component_mse.detach().cpu().numpy().astype(np.float64) * batch_size
         total_count += batch_size
 
     metrics = {key: value / max(total_count, 1) for key, value in totals.items()}
     metrics["risk_loss_weight"] = risk_weight
+    metrics["risk_aux_weight"] = aux_weight
+    metrics["downside_direct_weight"] = downside_weight
+    metrics["counterfactual_risk_weight"] = counterfactual_weight
     metrics["improvement_vs_zero_baseline"] = 1.0 - metrics["raw_denoising_mse"] / max(metrics["zero_noise_baseline_mse"], EPS)
+
+    for idx, column in enumerate(RISK_SIGNATURE_COLUMNS):
+        metrics[f"risk_component_mse_{column}"] = float(component_totals[idx] / max(total_count, 1))
+
     return metrics
 
 
@@ -736,12 +1028,22 @@ def evaluate_model(
         "weighted_denoising_loss": 0.0,
         "raw_denoising_mse": 0.0,
         "x0_mse": 0.0,
+        "residual_x0_mse": 0.0,
         "retrieval_anchor_mse": 0.0,
+        "weighted_risk_control_mse": 0.0,
+        "soft_risk_control_mse": 0.0,
+        "hard_risk_control_mse": 0.0,
         "risk_control_mse": 0.0,
+        "risk_aux_mse": 0.0,
+        "downside_direct_mse": 0.0,
+        "corr_direct_mse": 0.0,
+        "drawdown_direct_mse": 0.0,
+        "semivol_direct_mse": 0.0,
         "zero_noise_baseline_mse": 0.0,
     }
     bucket_totals = {"low": 0.0, "medium": 0.0, "high": 0.0}
     bucket_counts = {"low": 0, "medium": 0, "high": 0}
+    component_totals = np.zeros(len(RISK_SIGNATURE_COLUMNS), dtype=np.float64)
     total_count = 0
 
     with torch.no_grad():
@@ -756,31 +1058,67 @@ def evaluate_model(
                 t = scheduler.sample_timesteps(batch_size, generator)
                 true_noise = torch.randn(residual_x0.shape, dtype=torch.float32, device=device, generator=generator)
                 x_t = scheduler.add_noise(residual_x0, true_noise, t)
-                predicted_noise = model(x_t, condition, t)
+                predicted_noise, risk_aux_pred = model(x_t, condition, target_risk, t, return_aux=True)
                 residual_pred = scheduler.estimate_x0(x_t, predicted_noise, t)
                 x0_pred = retrieval_anchor + residual_pred
                 raw_mse = per_sample_mse(predicted_noise, true_noise)
                 denoising_loss = (raw_mse * scheduler.timestep_weights(t)).mean() if CONFIG.use_weighted_timestep_loss else raw_mse.mean()
                 x0_mse = F.mse_loss(x0_pred, x0)
+                residual_x0_mse = F.mse_loss(residual_pred, residual_x0)
                 anchor_mse = F.mse_loss(retrieval_anchor, x0)
-                risk_mse = risk_control_loss(
+                risk_aux_mse = F.mse_loss(risk_aux_pred, target_risk)
+                risk_gate = scheduler.risk_gate_weights(t)
+                weighted_risk_mse, soft_risk_mse, soft_component_mse, soft_predicted_risk = risk_control_metrics(
                     x0_pred_scaled=x0_pred,
                     target_risk_scaled=target_risk,
                     return_mean=tensors["return_mean"],
                     return_scale=tensors["return_scale"],
                     risk_mean=tensors["risk_mean"],
                     risk_std=tensors["risk_std"],
+                    gate_weights=risk_gate,
+                    downside_mode="soft",
                 )
-                total_loss = denoising_loss + CONFIG.x0_loss_weight * x0_mse + risk_weight * risk_mse
+                _, hard_risk_mse, hard_component_mse, _ = risk_control_metrics(
+                    x0_pred_scaled=x0_pred,
+                    target_risk_scaled=target_risk,
+                    return_mean=tensors["return_mean"],
+                    return_scale=tensors["return_scale"],
+                    risk_mean=tensors["risk_mean"],
+                    risk_std=tensors["risk_std"],
+                    gate_weights=None,
+                    downside_mode="hard",
+                )
+                direct_losses = direct_component_losses(soft_predicted_risk, target_risk)
+                total_loss = (
+                    denoising_loss
+                    + CONFIG.x0_loss_weight * x0_mse
+                    + CONFIG.residual_x0_loss_weight * residual_x0_mse
+                    + risk_weight * weighted_risk_mse
+                    + CONFIG.risk_aux_loss_max_weight * risk_aux_mse
+                    + CONFIG.downside_direct_loss_max_weight * direct_losses["downside_direct_mse"]
+                    + CONFIG.corr_direct_loss_max_weight * direct_losses["corr_direct_mse"]
+                    + CONFIG.drawdown_direct_loss_max_weight * direct_losses["drawdown_direct_mse"]
+                    + CONFIG.semivol_direct_loss_max_weight * direct_losses["semivol_direct_mse"]
+                )
                 baseline_mse = per_sample_mse(torch.zeros_like(true_noise), true_noise)
 
                 totals["total_loss"] += float(total_loss.item()) * batch_size
                 totals["weighted_denoising_loss"] += float(denoising_loss.item()) * batch_size
                 totals["raw_denoising_mse"] += float(raw_mse.sum().item())
                 totals["x0_mse"] += float(x0_mse.item()) * batch_size
+                totals["residual_x0_mse"] += float(residual_x0_mse.item()) * batch_size
                 totals["retrieval_anchor_mse"] += float(anchor_mse.item()) * batch_size
-                totals["risk_control_mse"] += float(risk_mse.item()) * batch_size
+                totals["weighted_risk_control_mse"] += float(weighted_risk_mse.item()) * batch_size
+                totals["soft_risk_control_mse"] += float(soft_risk_mse.item()) * batch_size
+                totals["hard_risk_control_mse"] += float(hard_risk_mse.item()) * batch_size
+                totals["risk_control_mse"] += float(hard_risk_mse.item()) * batch_size
+                totals["risk_aux_mse"] += float(risk_aux_mse.item()) * batch_size
+                totals["downside_direct_mse"] += float(direct_losses["downside_direct_mse"].item()) * batch_size
+                totals["corr_direct_mse"] += float(direct_losses["corr_direct_mse"].item()) * batch_size
+                totals["drawdown_direct_mse"] += float(direct_losses["drawdown_direct_mse"].item()) * batch_size
+                totals["semivol_direct_mse"] += float(direct_losses["semivol_direct_mse"].item()) * batch_size
                 totals["zero_noise_baseline_mse"] += float(baseline_mse.sum().item())
+                component_totals += hard_component_mse.detach().cpu().numpy().astype(np.float64) * batch_size
                 total_count += batch_size
 
                 ratios = t.float() / max(float(scheduler.num_steps - 1), 1.0)
@@ -805,10 +1143,13 @@ def evaluate_model(
         metrics[f"{bucket_name}_noise_mse"] = bucket_totals[bucket_name] / max(bucket_counts[bucket_name], 1)
 
     metrics["medium_high_noise_mse"] = float(np.mean([metrics["medium_noise_mse"], metrics["high_noise_mse"]]))
+
+    for idx, column in enumerate(RISK_SIGNATURE_COLUMNS):
+        metrics[f"risk_component_mse_{column}"] = float(component_totals[idx] / max(total_count, 1))
+
     return metrics
 
 
-# Output helpers
 def save_checkpoint(path: Path, model: nn.Module, optimizer: torch.optim.Optimizer, epoch: int, metric_name: str, metric_value: float, model_config: dict) -> None:
     torch.save(
         {
@@ -819,17 +1160,19 @@ def save_checkpoint(path: Path, model: nn.Module, optimizer: torch.optim.Optimiz
             "optimizer_state_dict": optimizer.state_dict(),
             "model_config": model_config,
             "train_config": asdict(CONFIG),
+            "note": "Checkpoint stores EMA weights for stronger validation/test stability.",
         },
         path,
     )
 
 
-def save_training_state(model: nn.Module, optimizer: torch.optim.Optimizer, epoch: int, best_epochs: dict[str, int], model_config: dict) -> None:
+def save_training_state(model: nn.Module, ema_model: nn.Module, optimizer: torch.optim.Optimizer, epoch: int, best_epochs: dict[str, int], model_config: dict) -> None:
     torch.save(
         {
             "epoch": epoch,
             "best_epochs": best_epochs,
             "model_state_dict": model.state_dict(),
+            "ema_model_state_dict": ema_model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "model_config": model_config,
             "train_config": asdict(CONFIG),
@@ -871,11 +1214,11 @@ def plot_history(history_df: pd.DataFrame) -> None:
     plt.plot(history_df["epoch"], history_df["val_total_loss"], marker="o", linewidth=2, label="Validation Total Loss")
     plt.plot(history_df["epoch"], history_df["train_weighted_denoising_loss"], marker="s", linewidth=2, label="Training Weighted Denoising Loss")
     plt.plot(history_df["epoch"], history_df["val_weighted_denoising_loss"], marker="s", linewidth=2, label="Validation Weighted Denoising Loss")
-    plt.plot(history_df["epoch"], history_df["train_risk_control_mse"], marker="D", linewidth=2, label="Training Risk-Control MSE")
-    plt.plot(history_df["epoch"], history_df["val_risk_control_mse"], marker="D", linewidth=2, label="Validation Risk-Control MSE")
+    plt.plot(history_df["epoch"], history_df["train_weighted_risk_control_mse"], marker="D", linewidth=2, label="Training Weighted Risk-Control MSE")
+    plt.plot(history_df["epoch"], history_df["val_weighted_risk_control_mse"], marker="D", linewidth=2, label="Validation Weighted Risk-Control MSE")
     best_row = history_df.loc[history_df["val_balanced_selection_loss"].idxmin()]
     plt.axvline(best_row["epoch"], linestyle="--", linewidth=2, label=f"Best Balanced Epoch {int(best_row['epoch'])}")
-    plt.title("Risk-Retrieval-Residual-Guided DDPM v7 Loss Components")
+    plt.title("Risk-Retrieval-Guided DDPM v7.1 Loss Components")
     plt.xlabel("Epoch")
     plt.ylabel("Loss / MSE")
     plt.legend()
@@ -890,7 +1233,7 @@ def plot_history(history_df: pd.DataFrame) -> None:
     plt.plot(history_df["epoch"], history_df["val_low_noise_mse"], marker="o", linewidth=2, label="Validation Low-Noise MSE")
     best_row = history_df.loc[history_df["val_medium_high_noise_mse"].idxmin()]
     plt.axvline(best_row["epoch"], linestyle="--", linewidth=2, label=f"Best Denoising Epoch {int(best_row['epoch'])}")
-    plt.title("Risk-Retrieval-Residual-Guided DDPM v7 Validation Denoising MSE")
+    plt.title("Risk-Retrieval-Guided DDPM v7.1 Validation Denoising MSE")
     plt.xlabel("Epoch")
     plt.ylabel("Denoising MSE")
     plt.legend()
@@ -902,9 +1245,11 @@ def plot_history(history_df: pd.DataFrame) -> None:
     plt.figure(figsize=(14, 7))
     plt.plot(history_df["epoch"], history_df["train_risk_control_mse"], marker="o", linewidth=2, label="Training Risk-Control MSE")
     plt.plot(history_df["epoch"], history_df["val_risk_control_mse"], marker="o", linewidth=2, label="Validation Risk-Control MSE")
-    best_row = history_df.loc[history_df["val_risk_control_mse"].idxmin()]
+    plt.plot(history_df["epoch"], history_df["train_downside_direct_mse"], marker="s", linewidth=2, label="Training Direct Downside MSE")
+    plt.plot(history_df["epoch"], history_df["val_downside_direct_mse"], marker="s", linewidth=2, label="Validation Direct Downside MSE")
+    best_row = history_df.loc[history_df["val_weighted_risk_control_mse"].idxmin()]
     plt.axvline(best_row["epoch"], linestyle="--", linewidth=2, label=f"Best Control Epoch {int(best_row['epoch'])}")
-    plt.title("Risk-Retrieval-Residual-Guided DDPM v7 Risk-Control Loss")
+    plt.title("Risk-Retrieval-Guided DDPM v7.1 Risk-Control Loss")
     plt.xlabel("Epoch")
     plt.ylabel("Risk-Control MSE")
     plt.legend()
@@ -928,7 +1273,7 @@ def plot_final_metrics(final_metrics_df: pd.DataFrame) -> None:
     plt.bar(x, test_rows["medium_high_noise_mse"], width=width, label="Medium/High MSE")
     plt.bar(x + width, test_rows["risk_control_mse"], width=width, label="Risk-Control MSE")
     plt.xticks(x, labels, rotation=25, ha="right")
-    plt.title("Risk-Retrieval-Residual-Guided DDPM v7 Final Test Metrics")
+    plt.title("Risk-Retrieval-Guided DDPM v7.1 Final Test Metrics")
     plt.xlabel("Checkpoint")
     plt.ylabel("MSE Lower Is Better")
     plt.legend()
@@ -937,20 +1282,37 @@ def plot_final_metrics(final_metrics_df: pd.DataFrame) -> None:
     plt.savefig(FINAL_METRICS_FIGURE_PATH, dpi=300)
     plt.close()
 
+    component_cols = [f"risk_component_mse_{column}" for column in RISK_SIGNATURE_COLUMNS]
+    existing = [col for col in component_cols if col in test_rows.columns]
+
+    if existing:
+        component_df = test_rows[["checkpoint"] + existing].set_index("checkpoint")
+        component_df.columns = [col.replace("risk_component_mse_", "") for col in component_df.columns]
+        component_df.T.plot(kind="bar", figsize=(16, 8))
+        plt.title("Risk-Control Component MSE by Checkpoint")
+        plt.xlabel("Risk Component")
+        plt.ylabel("Component MSE Lower Is Better")
+        plt.xticks(rotation=35, ha="right")
+        plt.grid(axis="y", alpha=0.3)
+        plt.legend(title="Checkpoint")
+        plt.tight_layout()
+        plt.savefig(RISK_COMPONENT_FIGURE_PATH, dpi=300)
+        plt.close()
+
 
 def write_summary(history_df: pd.DataFrame, final_metrics_df: pd.DataFrame, model_config: dict, dataset_summary: dict) -> None:
     best_balanced = history_df.loc[history_df["val_balanced_selection_loss"].idxmin()]
-    best_control = history_df.loc[history_df["val_risk_control_mse"].idxmin()]
+    best_control = history_df.loc[history_df["val_hard_risk_control_mse"].idxmin()]
     best_denoising = history_df.loc[history_df["val_medium_high_noise_mse"].idxmin()]
     lines = []
-    lines.append("Risk-Retrieval-Residual-Guided DDPM Pipeline v7 Training Summary")
+    lines.append("Risk-Retrieval-Guided DDPM Pipeline v7.1 Downside-Control Training Summary")
     lines.append("")
     lines.append(f"Created at UTC: {datetime.now(timezone.utc).isoformat()}")
     lines.append(f"Project root: {PROJECT_ROOT}")
     lines.append(f"Dataset directory: {WINDOWS_DIR}")
     lines.append("")
     lines.append("Purpose")
-    lines.append("This model uses middle-ground nearest-neighbor historical risk retrieval as an explicit anchor path, trains the DDPM to denoise only the residual correction around that anchor, and prioritizes risk-control fidelity in selection.")
+    lines.append("This v7.1 version targets the remaining downside-probability and risk-sensitivity bottleneck using stronger weak-component weights, direct downside loss, stress-window oversampling, stronger risk embeddings, risk auxiliary prediction, and counterfactual risk-conditioning loss.")
     lines.append("")
     lines.append("Dataset")
     lines.append(json.dumps(dataset_summary, indent=2))
@@ -958,11 +1320,14 @@ def write_summary(history_df: pd.DataFrame, final_metrics_df: pd.DataFrame, mode
     lines.append("Model config")
     lines.append(json.dumps(model_config, indent=2))
     lines.append("")
+    lines.append("Control loss weights")
+    lines.append(json.dumps(CONTROL_LOSS_WEIGHTS, indent=2))
+    lines.append("")
     lines.append("Best checkpoints")
     lines.append(f"Best balanced epoch: {int(best_balanced['epoch'])}")
     lines.append(f"Best balanced selection loss: {float(best_balanced['val_balanced_selection_loss']):.6f}")
     lines.append(f"Best control epoch: {int(best_control['epoch'])}")
-    lines.append(f"Best validation risk-control MSE: {float(best_control['val_risk_control_mse']):.6f}")
+    lines.append(f"Best validation hard risk-control MSE: {float(best_control['val_weighted_risk_control_mse']):.6f}")
     lines.append(f"Best denoising epoch: {int(best_denoising['epoch'])}")
     lines.append(f"Best validation medium/high MSE: {float(best_denoising['val_medium_high_noise_mse']):.6f}")
     lines.append("")
@@ -989,6 +1354,7 @@ def write_manifest(model_config: dict) -> None:
         "artifact_root": str(ARTIFACT_ROOT),
         "dataset_dir": str(WINDOWS_DIR),
         "train_config": asdict(CONFIG),
+        "control_loss_weights": CONTROL_LOSS_WEIGHTS,
         "model_config": model_config,
         "input_files": {
             "X_train": str(WINDOWS_DIR / "X_train.npy"),
@@ -997,25 +1363,13 @@ def write_manifest(model_config: dict) -> None:
             "C_val": str(WINDOWS_DIR / "C_val.npy"),
             "X_test": str(WINDOWS_DIR / "X_test.npy"),
             "C_test": str(WINDOWS_DIR / "C_test.npy"),
-            "risk_signature_train_scaled": str(WINDOWS_DIR / "risk_signature_train_scaled.npy"),
-            "risk_signature_val_scaled": str(WINDOWS_DIR / "risk_signature_val_scaled.npy"),
-            "risk_signature_test_scaled": str(WINDOWS_DIR / "risk_signature_test_scaled.npy"),
+            "risk_signature_train": str(first_existing([WINDOWS_DIR / "risk_signature_train_scaled.npy", WINDOWS_DIR / "risk_signature_train.npy"])),
+            "risk_signature_val": str(first_existing([WINDOWS_DIR / "risk_signature_val_scaled.npy", WINDOWS_DIR / "risk_signature_val.npy"])),
+            "risk_signature_test": str(first_existing([WINDOWS_DIR / "risk_signature_test_scaled.npy", WINDOWS_DIR / "risk_signature_test.npy"])),
             "scalers": str(WINDOWS_DIR / "scalers.json"),
             "risk_signature_metadata": str(WINDOWS_DIR / "risk_signature_metadata.json"),
         },
-        "input_sha256": {
-            "X_train": file_sha256(WINDOWS_DIR / "X_train.npy"),
-            "C_train": file_sha256(WINDOWS_DIR / "C_train.npy"),
-            "X_val": file_sha256(WINDOWS_DIR / "X_val.npy"),
-            "C_val": file_sha256(WINDOWS_DIR / "C_val.npy"),
-            "X_test": file_sha256(WINDOWS_DIR / "X_test.npy"),
-            "C_test": file_sha256(WINDOWS_DIR / "C_test.npy"),
-            "risk_signature_train_scaled": file_sha256(WINDOWS_DIR / "risk_signature_train_scaled.npy"),
-            "risk_signature_val_scaled": file_sha256(WINDOWS_DIR / "risk_signature_val_scaled.npy"),
-            "risk_signature_test_scaled": file_sha256(WINDOWS_DIR / "risk_signature_test_scaled.npy"),
-            "scalers": file_sha256(WINDOWS_DIR / "scalers.json"),
-            "risk_signature_metadata": file_sha256(WINDOWS_DIR / "risk_signature_metadata.json"),
-        },
+        "package_versions": package_versions(),
         "outputs": {
             "best_balanced_checkpoint": str(BEST_BALANCED_CHECKPOINT_PATH),
             "best_control_checkpoint": str(BEST_CONTROL_CHECKPOINT_PATH),
@@ -1029,25 +1383,76 @@ def write_manifest(model_config: dict) -> None:
             "denoising_figure": str(DENOISING_FIGURE_PATH),
             "control_figure": str(CONTROL_FIGURE_PATH),
             "final_metrics_figure": str(FINAL_METRICS_FIGURE_PATH),
+            "risk_component_figure": str(RISK_COMPONENT_FIGURE_PATH),
             "retrieval_feature_stats": str(RETRIEVAL_FEATURE_STATS_PATH),
+            "stress_sampling_stats": str(STRESS_SAMPLING_STATS_PATH),
         },
-        "package_versions": package_versions(),
         "run_command": "py -u counterfactual_data_build/src/training/train_risk_retrieval_guided_ddpm_pipeline_v7.py",
     }
     save_json(MANIFEST_PATH, manifest)
 
 
-# Main
+def print_final_leaderboard(final_metrics_df: pd.DataFrame) -> None:
+    test_rows = final_metrics_df[final_metrics_df["split"] == "test"].copy()
+
+    if test_rows.empty:
+        return
+
+    test_rows["residual_improvement_vs_retrieval"] = 1.0 - test_rows["x0_mse"] / np.maximum(test_rows["retrieval_anchor_mse"], EPS)
+    test_rows["selection_score"] = (
+        0.40 * test_rows["weighted_risk_control_mse"]
+        + 0.20 * test_rows["risk_component_mse_target_downside_probability"]
+        + 0.15 * test_rows["risk_component_mse_target_avg_abs_correlation"]
+        + 0.15 * test_rows["medium_high_noise_mse"]
+        + 0.15 * test_rows["x0_mse"]
+        - 0.05 * test_rows["improvement_vs_zero_baseline"]
+    )
+    test_rows = test_rows.sort_values("selection_score", ascending=True)
+    display_cols = [
+        "checkpoint",
+        "selection_score",
+        "medium_high_noise_mse",
+        "risk_control_mse",
+        "weighted_risk_control_mse",
+        "risk_component_mse_target_downside_probability",
+        "risk_component_mse_target_avg_abs_correlation",
+        "x0_mse",
+        "retrieval_anchor_mse",
+        "residual_improvement_vs_retrieval",
+        "improvement_vs_zero_baseline",
+    ]
+    print("")
+    print("Final test leaderboard")
+    print(test_rows[display_cols].to_string(index=False))
+
+    worst_components = []
+    best_row = test_rows.iloc[0]
+
+    for column in RISK_SIGNATURE_COLUMNS:
+        metric_name = f"risk_component_mse_{column}"
+
+        if metric_name in best_row:
+            worst_components.append((column, float(best_row[metric_name])))
+
+    worst_components = sorted(worst_components, key=lambda item: item[1], reverse=True)
+    print("")
+    print("Worst risk components for selected checkpoint:", best_row["checkpoint"])
+
+    for name, value in worst_components[:9]:
+        print(f"{name}: {value:.6f}")
+
+
 def main() -> None:
     configure_determinism()
     device = get_device()
 
     print("")
-    print("Train Risk-Retrieval-Residual-Guided DDPM Pipeline v7")
+    print("Train Risk-Retrieval-Guided DDPM Pipeline v7.1 Downside Control")
     print("Project root:", PROJECT_ROOT)
     print("Dataset:", WINDOWS_DIR)
     print("Device:", device)
     print("Seed:", CONFIG.seed)
+    print("Focus: downside probability, stronger risk sensitivity, stress oversampling")
 
     (
         X_train,
@@ -1063,6 +1468,15 @@ def main() -> None:
         risk_metadata,
         dataset_summary,
     ) = load_dataset()
+
+    print("")
+    print("Loaded dataset")
+    print("X_train:", X_train.shape)
+    print("X_val:", X_val.shape)
+    print("X_test:", X_test.shape)
+    print("C_train:", C_train.shape)
+    print("Risk_train:", risk_train_scaled.shape)
+    print("Target cols:", scalers.get("target_cols", []))
 
     print("")
     print("Building retrieval features")
@@ -1084,6 +1498,12 @@ def main() -> None:
     condition_dim = int(C_train_aug.shape[-1])
     risk_signature_dim = int(risk_train_scaled.shape[-1])
 
+    print("Retrieval neighbor count:", CONFIG.retrieval_neighbor_count)
+    print("Retrieval anchor temperature:", CONFIG.retrieval_anchor_temperature)
+    print("Train retrieval anchor MSE:", f"{float(np.mean((anchor_train - X_train) ** 2)):.6f}")
+    print("Validation retrieval anchor MSE:", f"{float(np.mean((anchor_val - X_val) ** 2)):.6f}")
+    print("Test retrieval anchor MSE:", f"{float(np.mean((anchor_test - X_test) ** 2)):.6f}")
+
     return_mean = torch.tensor(np.array(scalers["return_scaler_mean"], dtype=np.float32), dtype=torch.float32, device=device)
     return_scale = torch.tensor(np.array(scalers["return_scaler_scale"], dtype=np.float32), dtype=torch.float32, device=device)
     risk_mean = torch.tensor(np.array(risk_metadata["risk_signature_mean"], dtype=np.float32), dtype=torch.float32, device=device)
@@ -1098,7 +1518,7 @@ def main() -> None:
     model_config = {
         "model_name": CONFIG.model_name,
         "model_class": "RiskRetrievalResidualGuidedDDPMv7",
-        "training_target": "residual_x0_minus_middle_ground_retrieval_anchor",
+        "training_target": "residual_x0_minus_risk_retrieval_anchor",
         "dataset_name": CONFIG.dataset_name,
         "input_dim": input_dim,
         "base_condition_dim": base_condition_dim,
@@ -1112,6 +1532,8 @@ def main() -> None:
         "num_blocks": CONFIG.num_blocks,
         "num_heads": CONFIG.num_heads,
         "dropout": CONFIG.dropout,
+        "risk_embedding_scale": CONFIG.risk_embedding_scale,
+        "ema_decay": CONFIG.ema_decay,
         "num_diffusion_steps": CONFIG.num_diffusion_steps,
         "beta_start": CONFIG.beta_start,
         "beta_end": CONFIG.beta_end,
@@ -1122,23 +1544,41 @@ def main() -> None:
         "retrieval_neighbor_count": CONFIG.retrieval_neighbor_count,
         "retrieval_anchor_temperature": CONFIG.retrieval_anchor_temperature,
         "retrieval_feature_stats_path": str(RETRIEVAL_FEATURE_STATS_PATH),
+        "stress_sampling_stats_path": str(STRESS_SAMPLING_STATS_PATH),
         "target_cols": scalers.get("target_cols", []),
         "condition_cols": scalers.get("condition_cols", []),
         "risk_signature_columns": risk_metadata.get("risk_signature_columns", RISK_SIGNATURE_COLUMNS),
+        "control_loss_weights": CONTROL_LOSS_WEIGHTS,
     }
     save_json(CONFIG_PATH, model_config)
 
     train_dataset = RiskRetrievalDataset(X_train, C_train_aug, risk_train_scaled, anchor_train)
     val_dataset = RiskRetrievalDataset(X_val, C_val_aug, risk_val_scaled, anchor_val)
     test_dataset = RiskRetrievalDataset(X_test, C_test_aug, risk_test_scaled, anchor_test)
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=CONFIG.batch_size,
-        shuffle=True,
-        generator=make_generator(CONFIG.seed),
-        num_workers=CONFIG.num_workers,
-        drop_last=False,
-    )
+
+    if CONFIG.use_stress_oversampling:
+        stress_weights = compute_stress_sample_weights(risk_train_scaled)
+        sampler = WeightedRandomSampler(
+            weights=torch.tensor(stress_weights, dtype=torch.double),
+            num_samples=len(stress_weights),
+            replacement=True,
+            generator=make_generator(CONFIG.seed),
+        )
+        train_loader = DataLoader(train_dataset, batch_size=CONFIG.batch_size, sampler=sampler, num_workers=CONFIG.num_workers, drop_last=False)
+        print("Stress oversampling: enabled")
+        print("Stress sample weight mean:", f"{float(stress_weights.mean()):.4f}")
+        print("Stress sample weight max:", f"{float(stress_weights.max()):.4f}")
+    else:
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=CONFIG.batch_size,
+            shuffle=True,
+            generator=make_generator(CONFIG.seed),
+            num_workers=CONFIG.num_workers,
+            drop_last=False,
+        )
+        print("Stress oversampling: disabled")
+
     val_loader = DataLoader(val_dataset, batch_size=CONFIG.batch_size, shuffle=False, num_workers=CONFIG.num_workers, drop_last=False)
     test_loader = DataLoader(test_dataset, batch_size=CONFIG.batch_size, shuffle=False, num_workers=CONFIG.num_workers, drop_last=False)
     loaders = {"train": train_loader, "validation": val_loader, "test": test_loader}
@@ -1155,10 +1595,16 @@ def main() -> None:
         dropout=CONFIG.dropout,
         risk_dim=risk_signature_dim,
         retrieval_dim=retrieval_dim,
+        risk_embedding_scale=CONFIG.risk_embedding_scale,
     ).to(device)
+    ema_model = copy_model(model)
     scheduler = DiffusionScheduler(CONFIG, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=CONFIG.learning_rate, weight_decay=CONFIG.weight_decay)
-    lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=CONFIG.epochs, eta_min=CONFIG.learning_rate * 0.10)
+    lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer,
+        T_max=CONFIG.epochs,
+        eta_min=CONFIG.learning_rate * CONFIG.min_learning_rate_ratio,
+    )
 
     best_balanced = float("inf")
     best_control = float("inf")
@@ -1173,15 +1619,18 @@ def main() -> None:
     print("Base condition dim:", base_condition_dim)
     print("Retrieval dim:", retrieval_dim)
     print("Augmented condition dim:", condition_dim)
+    print("Risk signature dim:", risk_signature_dim)
     print("Sequence length:", seq_len)
     print("Train windows:", len(train_dataset))
     print("Validation windows:", len(val_dataset))
     print("Test windows:", len(test_dataset))
+    print("Risk embedding scale:", CONFIG.risk_embedding_scale)
+    print("Control loss weights:", CONTROL_LOSS_WEIGHTS)
 
     for epoch in range(1, CONFIG.epochs + 1):
-        train_metrics = train_one_epoch(model, train_loader, scheduler, optimizer, device, epoch, tensors)
+        train_metrics = train_one_epoch(model, ema_model, train_loader, scheduler, optimizer, device, epoch, tensors)
         val_metrics = evaluate_model(
-            model=model,
+            model=ema_model,
             loader=val_loader,
             scheduler=scheduler,
             device=device,
@@ -1192,9 +1641,12 @@ def main() -> None:
         lr_scheduler.step()
 
         val_balanced = (
-            0.60 * val_metrics["risk_control_mse"]
-            + 0.30 * val_metrics["medium_high_noise_mse"]
-            + 0.10 * val_metrics["x0_mse"]
+            0.34 * val_metrics["weighted_risk_control_mse"]
+            + 0.22 * val_metrics["risk_component_mse_target_downside_probability"]
+            + 0.14 * val_metrics["risk_component_mse_target_avg_abs_correlation"]
+            + 0.14 * val_metrics["medium_high_noise_mse"]
+            + 0.12 * val_metrics["x0_mse"]
+            + 0.04 * val_metrics["residual_x0_mse"]
         )
         row = {"epoch": epoch, "learning_rate": optimizer.param_groups[0]["lr"], "val_balanced_selection_loss": val_balanced}
 
@@ -1208,38 +1660,40 @@ def main() -> None:
         pd.DataFrame(history_rows).to_csv(HISTORY_PATH, index=False)
 
         improved_balanced = val_balanced < best_balanced - 1e-6
-        improved_control = val_metrics["risk_control_mse"] < best_control - 1e-6
+        improved_control = val_metrics["weighted_risk_control_mse"] < best_control - 1e-6
         improved_denoising = val_metrics["medium_high_noise_mse"] < best_denoising - 1e-6
 
         if improved_balanced:
             best_balanced = val_balanced
             best_epochs["balanced"] = epoch
             bad_epochs = 0
-            save_checkpoint(BEST_BALANCED_CHECKPOINT_PATH, model, optimizer, epoch, "val_balanced_selection_loss", best_balanced, model_config)
+            save_checkpoint(BEST_BALANCED_CHECKPOINT_PATH, ema_model, optimizer, epoch, "val_balanced_selection_loss", best_balanced, model_config)
         else:
             bad_epochs += 1
 
         if improved_control:
-            best_control = val_metrics["risk_control_mse"]
+            best_control = val_metrics["weighted_risk_control_mse"]
             best_epochs["control"] = epoch
-            save_checkpoint(BEST_CONTROL_CHECKPOINT_PATH, model, optimizer, epoch, "val_risk_control_mse", best_control, model_config)
+            save_checkpoint(BEST_CONTROL_CHECKPOINT_PATH, ema_model, optimizer, epoch, "val_weighted_risk_control_mse", best_control, model_config)
 
         if improved_denoising:
             best_denoising = val_metrics["medium_high_noise_mse"]
             best_epochs["denoising"] = epoch
-            save_checkpoint(BEST_DENOISING_CHECKPOINT_PATH, model, optimizer, epoch, "val_medium_high_noise_mse", best_denoising, model_config)
+            save_checkpoint(BEST_DENOISING_CHECKPOINT_PATH, ema_model, optimizer, epoch, "val_medium_high_noise_mse", best_denoising, model_config)
 
         print(
             f"Epoch {epoch:03d} | "
             f"train_total={train_metrics['total_loss']:.6f} | "
             f"val_total={val_metrics['total_loss']:.6f} | "
-            f"val_mse={val_metrics['raw_denoising_mse']:.6f} | "
             f"val_med_high={val_metrics['medium_high_noise_mse']:.6f} | "
             f"val_control={val_metrics['risk_control_mse']:.6f} | "
+            f"val_w_control={val_metrics['weighted_risk_control_mse']:.6f} | "
+            f"val_downside={val_metrics['risk_component_mse_target_downside_probability']:.6f} | "
+            f"val_corr={val_metrics['risk_component_mse_target_avg_abs_correlation']:.6f} | "
             f"val_x0={val_metrics['x0_mse']:.6f} | "
-            f"anchor_x0={val_metrics['retrieval_anchor_mse']:.6f} | "
             f"balanced={val_balanced:.6f} | "
             f"risk_w={current_risk_weight(epoch):.4f} | "
+            f"down_w={current_linear_weight(epoch, CONFIG.downside_direct_loss_max_weight, CONFIG.risk_loss_warmup_epochs):.4f} | "
             f"best_balanced={best_epochs['balanced']} | "
             f"best_control={best_epochs['control']} | "
             f"best_denoising={best_epochs['denoising']}"
@@ -1251,14 +1705,14 @@ def main() -> None:
             print("Best balanced epoch:", best_epochs["balanced"])
             print("Best balanced selection loss:", f"{best_balanced:.6f}")
             print("Best control epoch:", best_epochs["control"])
-            print("Best validation risk-control MSE:", f"{best_control:.6f}")
+            print("Best validation weighted risk-control MSE:", f"{best_control:.6f}")
             print("Best denoising epoch:", best_epochs["denoising"])
             print("Best validation medium/high MSE:", f"{best_denoising:.6f}")
             break
 
     history_df = pd.DataFrame(history_rows)
     final_epoch = int(history_df["epoch"].iloc[-1])
-    save_training_state(model, optimizer, final_epoch, best_epochs, model_config)
+    save_training_state(model, ema_model, optimizer, final_epoch, best_epochs, model_config)
     plot_history(history_df)
 
     checkpoint_paths = {
@@ -1266,23 +1720,21 @@ def main() -> None:
         "best_control": BEST_CONTROL_CHECKPOINT_PATH,
         "best_denoising": BEST_DENOISING_CHECKPOINT_PATH,
     }
-    final_metrics_df = checkpoint_eval_rows(model, checkpoint_paths, loaders, scheduler, device, tensors)
+    final_metrics_df = checkpoint_eval_rows(ema_model, checkpoint_paths, loaders, scheduler, device, tensors)
     final_metrics_df.to_csv(FINAL_METRICS_PATH, index=False)
     plot_final_metrics(final_metrics_df)
     write_summary(history_df, final_metrics_df, model_config, dataset_summary)
     write_manifest(model_config)
+    print_final_leaderboard(final_metrics_df)
 
     print("")
     print("Training complete")
     print("Best balanced epoch:", best_epochs["balanced"])
     print("Best balanced selection loss:", f"{best_balanced:.6f}")
     print("Best control epoch:", best_epochs["control"])
-    print("Best validation risk-control MSE:", f"{best_control:.6f}")
+    print("Best validation weighted risk-control MSE:", f"{best_control:.6f}")
     print("Best denoising epoch:", best_epochs["denoising"])
     print("Best validation medium/high MSE:", f"{best_denoising:.6f}")
-    print("")
-    print("Final metrics")
-    print(final_metrics_df.to_string(index=False))
     print("")
     print("Saved best balanced checkpoint:", BEST_BALANCED_CHECKPOINT_PATH)
     print("Saved best control checkpoint:", BEST_CONTROL_CHECKPOINT_PATH)
@@ -1297,6 +1749,7 @@ def main() -> None:
     print("Saved denoising plot:", DENOISING_FIGURE_PATH)
     print("Saved control plot:", CONTROL_FIGURE_PATH)
     print("Saved final metrics plot:", FINAL_METRICS_FIGURE_PATH)
+    print("Saved risk component plot:", RISK_COMPONENT_FIGURE_PATH)
 
 
 if __name__ == "__main__":

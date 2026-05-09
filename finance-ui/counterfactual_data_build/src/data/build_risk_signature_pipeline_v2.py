@@ -37,7 +37,9 @@ class PipelineConfig:
     horizon: int = 30
     past_lookback: int = 63
     market_data_source: str = "live_yfinance"
-    live_price_tickers: Tuple[str, ...] = ("SPY", "QQQ", "GLD", "CL=F", "GC=F", "ZN=F")
+    live_price_tickers: Tuple[str, ...] = ("SPY", "QQQ", "CL=F", "GC=F", "ZN=F")
+    target_price_symbols: Tuple[str, ...] = ("SPY", "QQQ", "CL", "GC", "ZN")
+    enforce_target_price_symbols: bool = True
     live_price_start: str = "2010-01-01"
     live_price_end: Optional[str] = None
     live_price_interval: str = "1d"
@@ -54,6 +56,32 @@ class PipelineConfig:
 
 
 CONFIG = PipelineConfig()
+
+
+ASSET_ALIAS_MAP = {
+    "SPY": "SPY",
+    "QQQ": "QQQ",
+    "GLD": "GLD",
+    "CL": "CL",
+    "CL=F": "CL",
+    "CL_F": "CL",
+    "GC": "GC",
+    "GC=F": "GC",
+    "GC_F": "GC",
+    "ZN": "ZN",
+    "ZN=F": "ZN",
+    "ZN_F": "ZN",
+}
+
+MARKET_SYSTEM_SPREAD_PAIRS = [
+    ("QQQ", "SPY", "growth_vs_broad_equity"),
+    ("GC", "SPY", "gold_vs_equity_risk"),
+    ("CL", "SPY", "oil_vs_equity_risk"),
+    ("ZN", "SPY", "duration_vs_equity_risk"),
+    ("GC", "CL", "gold_vs_oil_inflation_mix"),
+]
+
+MARKET_SYSTEM_BETA_ASSETS = ("QQQ", "CL", "GC", "ZN")
 
 
 # Project paths
@@ -218,6 +246,44 @@ def first_existing_path(paths: List[Path]) -> Optional[Path]:
     return None
 
 
+def normalize_price_symbol(symbol: str) -> str:
+    cleaned = str(symbol).strip().upper()
+    cleaned = cleaned.replace(" ", "_")
+    cleaned = cleaned.replace("-", "_")
+
+    for suffix in ["_ADJ_CLOSE", "_ADJUSTED_CLOSE", "_CLOSE", "_PRICE"]:
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)]
+
+    return ASSET_ALIAS_MAP.get(cleaned, cleaned)
+
+
+def filter_and_order_market_price_columns(prices: pd.DataFrame, source_label: str) -> pd.DataFrame:
+    renamed = {column: normalize_price_symbol(column) for column in prices.columns}
+    normalized = prices.rename(columns=renamed)
+    normalized = normalized.loc[:, ~normalized.columns.duplicated()].copy()
+
+    if not CONFIG.enforce_target_price_symbols:
+        return normalized
+
+    target_symbols = list(CONFIG.target_price_symbols)
+    missing_symbols = [symbol for symbol in target_symbols if symbol not in normalized.columns]
+
+    if missing_symbols:
+        available_symbols = sorted(str(column) for column in normalized.columns)
+        raise ValueError(
+            "Market price data is missing required target symbols. "
+            f"Missing: {missing_symbols}. Available from {source_label}: {available_symbols}"
+        )
+
+    extra_symbols = [symbol for symbol in normalized.columns if symbol not in target_symbols]
+
+    if extra_symbols:
+        print("Dropping non-target market price columns:", extra_symbols)
+
+    return normalized[target_symbols].copy()
+
+
 def zscore_expanding_safe(series: pd.Series, min_periods: int = 63) -> pd.Series:
     expanding_mean = series.expanding(min_periods=min_periods).mean()
     expanding_std = series.expanding(min_periods=min_periods).std(ddof=0)
@@ -327,15 +393,10 @@ def fetch_live_market_prices_yfinance() -> Tuple[pd.DataFrame, Path]:
         else:
             raise RuntimeError("Could not find Close or Adj Close columns in yfinance output.")
 
-    alias_map = {
-        "CL=F": "CL",
-        "GC=F": "GC",
-        "ZN=F": "ZN",
-    }
-    close_frame = close_frame.rename(columns={column: alias_map.get(str(column), str(column)) for column in close_frame.columns})
     close_frame.index = pd.to_datetime(close_frame.index).tz_localize(None)
     close_frame = close_frame.sort_index().dropna(axis=1, how="all")
     close_frame = close_frame.ffill().dropna(how="all")
+    close_frame = filter_and_order_market_price_columns(close_frame, "live_yfinance")
 
     if close_frame.empty:
         raise RuntimeError("Live market price frame is empty after cleaning.")
@@ -390,6 +451,7 @@ def load_market_prices() -> Tuple[pd.DataFrame, Path]:
         wide = raw.pivot(index="date", columns=ticker_col, values=value_col)
         wide.columns = [clean_column_name(column).upper() for column in wide.columns]
         wide = wide.sort_index()
+        wide = filter_and_order_market_price_columns(wide, str(price_path))
         return wide, price_path
 
     wide = raw.set_index("date").sort_index()
@@ -408,6 +470,7 @@ def load_market_prices() -> Tuple[pd.DataFrame, Path]:
 
     wide = wide.rename(columns=renamed)
     wide = wide.loc[:, ~wide.columns.duplicated()].copy()
+    wide = filter_and_order_market_price_columns(wide, str(price_path))
     return wide, price_path
 
 
@@ -537,6 +600,44 @@ def load_event_calendar(index: pd.DatetimeIndex) -> Tuple[pd.DataFrame, Optional
 
 
 # Feature engineering
+def add_market_system_relationship_features(feature_df: pd.DataFrame, returns: pd.DataFrame) -> pd.DataFrame:
+    asset_returns = {column.replace("_log_return", ""): returns[column] for column in returns.columns}
+    engineered_features = {}
+
+    for left_asset, right_asset, label in MARKET_SYSTEM_SPREAD_PAIRS:
+        if left_asset not in asset_returns or right_asset not in asset_returns:
+            continue
+
+        spread = asset_returns[left_asset] - asset_returns[right_asset]
+
+        for window in [5, 21, 63]:
+            min_periods = max(3, window // 3)
+            column = f"{label}_return_spread_{window}d"
+            spread_feature = spread.rolling(window, min_periods=min_periods).sum()
+            engineered_features[column] = spread_feature
+            engineered_features[f"{column}_zscore"] = safe_z(spread_feature)
+
+    if "SPY" in asset_returns:
+        spy_return = asset_returns["SPY"]
+        spy_var_63d = spy_return.rolling(63, min_periods=21).var(ddof=0).replace(0.0, np.nan)
+
+        for asset in MARKET_SYSTEM_BETA_ASSETS:
+            if asset not in asset_returns:
+                continue
+
+            beta_col = f"{asset}_beta_to_SPY_63d"
+            cov_63d = asset_returns[asset].rolling(63, min_periods=21).cov(spy_return)
+            beta_feature = cov_63d / spy_var_63d
+            engineered_features[beta_col] = beta_feature
+            engineered_features[f"{beta_col}_zscore"] = safe_z(beta_feature)
+
+    if engineered_features:
+        engineered_df = pd.DataFrame(engineered_features, index=feature_df.index)
+        feature_df = pd.concat([feature_df, engineered_df], axis=1)
+
+    return feature_df
+
+
 def build_market_return_features(prices: pd.DataFrame) -> Tuple[pd.DataFrame, List[str], List[str]]:
     prices = prices.replace([np.inf, -np.inf], np.nan).ffill()
     returns = prices.apply(safe_log_return).replace([np.inf, -np.inf], np.nan)
@@ -566,6 +667,8 @@ def build_market_return_features(prices: pd.DataFrame) -> Tuple[pd.DataFrame, Li
         feature_df[f"{asset}_q99_return_63d"] = ret.rolling(63, min_periods=21).quantile(0.99)
         feature_df[f"{asset}_distance_from_50dma"] = price / price.rolling(50, min_periods=20).mean() - 1.0
         feature_df[f"{asset}_distance_from_200dma"] = price / price.rolling(200, min_periods=80).mean() - 1.0
+
+    feature_df = add_market_system_relationship_features(feature_df, returns)
 
     corr_cols = []
     asset_return_cols = target_return_cols
@@ -634,6 +737,22 @@ def add_event_features(feature_df: pd.DataFrame, event_df: pd.DataFrame) -> pd.D
         merged["event_risk_score"] = 0.0
 
     return merged
+
+
+def add_market_regime_flags(df: pd.DataFrame) -> pd.DataFrame:
+    df["high_vol_regime_flag"] = (df["vol_stress_score"] > 1.0).astype(float)
+    df["high_tail_risk_regime_flag"] = (df["tail_risk_score"] > 1.0).astype(float)
+    df["risk_off_regime_flag"] = ((df["risk_off_score"] > 1.0) & (df["avg_return_5d"] < 0.0)).astype(float)
+    df["rate_shock_regime_flag"] = (df["rate_shock_score"] > 1.0).astype(float)
+    df["inflation_shock_regime_flag"] = (df["inflation_shock_score"] > 1.0).astype(float)
+    df["high_corr_regime_flag"] = (df["cross_asset_corr_score"] > 1.0).astype(float)
+    df["drawdown_pressure_regime_flag"] = (df["drawdown_pressure_score"] > 1.0).astype(float)
+    df["calm_market_regime_flag"] = (
+        (df["vol_stress_score"] < -0.5)
+        & (df["tail_risk_score"] < -0.5)
+        & (df["cross_asset_corr_score"] < -0.5)
+    ).astype(float)
+    return df
 
 
 def add_risk_signature_scores(feature_df: pd.DataFrame, target_return_cols: List[str]) -> pd.DataFrame:
@@ -721,7 +840,7 @@ def add_risk_signature_scores(feature_df: pd.DataFrame, target_return_cols: List
         ["unemployment_z", "inversion_z"],
     )
 
-    gold_return = df["GLD_return_5d"] if "GLD_return_5d" in df.columns else 0.0
+    gold_return = df["GC_return_5d"] if "GC_return_5d" in df.columns else df["GLD_return_5d"] if "GLD_return_5d" in df.columns else 0.0
     spy_return = df["SPY_return_5d"] if "SPY_return_5d" in df.columns else df["avg_return_5d"]
     qqq_return = df["QQQ_return_5d"] if "QQQ_return_5d" in df.columns else df["avg_return_5d"]
 
@@ -757,6 +876,8 @@ def add_risk_signature_scores(feature_df: pd.DataFrame, target_return_cols: List
             df[column] = 0.0
 
         df[column] = df[column].replace([np.inf, -np.inf], np.nan)
+
+    df = add_market_regime_flags(df)
 
     return df
 
@@ -1087,10 +1208,13 @@ def main() -> None:
     scalers = transformed["scalers"]
     scalers.update(
         {
+            "target_price_symbols": list(CONFIG.target_price_symbols),
             "target_cols": target_return_cols,
             "context_cols": condition_cols,
             "risk_signature_columns": RISK_SIGNATURE_COLUMNS,
             "condition_cols": condition_cols + RISK_SIGNATURE_COLUMNS,
+            "observable_context_cols": condition_cols,
+            "risk_control_cols": RISK_SIGNATURE_COLUMNS,
             "full_condition_dim": int(transformed["full_condition"].shape[1]),
             "context_dim": int(C_context_raw.shape[1]),
             "risk_signature_dim": int(risk_raw.shape[1]),
@@ -1103,6 +1227,7 @@ def main() -> None:
     metadata = {
         "risk_signature_columns": RISK_SIGNATURE_COLUMNS,
         "risk_score_columns": CORE_RISK_SCORE_COLUMNS,
+        "target_price_symbols": list(CONFIG.target_price_symbols),
         "target_return_cols": target_return_cols,
         "context_cols": condition_cols,
         "corr_cols": corr_cols,
@@ -1134,6 +1259,7 @@ def main() -> None:
         "num_context_features": int(len(condition_cols)),
         "num_full_condition_features": int(transformed["full_condition"].shape[1]),
         "num_risk_signature_targets": int(len(RISK_SIGNATURE_COLUMNS)),
+        "target_price_symbols": list(CONFIG.target_price_symbols),
         "target_cols": target_return_cols,
         "core_risk_score_columns": CORE_RISK_SCORE_COLUMNS,
     }
@@ -1159,6 +1285,7 @@ def main() -> None:
     print("Daily features:", feature_output_path)
     print("Total windows:", X_raw.shape[0])
     print("Train/Val/Test:", len(train_idx), len(validation_idx), len(test_idx))
+    print("Target price symbols:", list(CONFIG.target_price_symbols))
     print("Assets:", target_return_cols)
     print("Context feature count:", len(condition_cols))
     print("Full condition feature count:", transformed["full_condition"].shape[1])

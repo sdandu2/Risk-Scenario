@@ -139,6 +139,7 @@ def auto_find_v9_path(generated_dir: Path, variant: str) -> Path | None:
 
 def auto_find_scalers_path(artifact_root: Path) -> Path | None:
     preferred = [
+        artifact_root / "processed" / "windows_risk_signature_v9_zn_yfinance" / "scalers.json",
         artifact_root / "processed" / "windows_risk_signature_v2_pipeline" / "scalers.json",
         artifact_root / "processed" / "windows_risk_signature_v3_pipeline" / "scalers.json",
         artifact_root / "processed" / "windows_risk_signature_v4_pipeline" / "scalers.json",
