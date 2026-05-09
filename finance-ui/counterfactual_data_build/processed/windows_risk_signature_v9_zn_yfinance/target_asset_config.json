@@ -1,0 +1,27 @@
+{
+  "target_assets": [
+    "CL",
+    "GC",
+    "ZN",
+    "QQQ",
+    "SPY"
+  ],
+  "target_cols": [
+    "CL_log_return",
+    "GC_log_return",
+    "ZN_log_return",
+    "QQQ_log_return",
+    "SPY_log_return"
+  ],
+  "ticker_map": {
+    "CL": "CL=F",
+    "GC": "GC=F",
+    "ZN": "ZN=F",
+    "QQQ": "QQQ",
+    "SPY": "SPY"
+  },
+  "processed_dir": "C:\\Users\\sammy\\finance-ui\\counterfactual_data_build\\processed\\windows_risk_signature_v9_zn_yfinance",
+  "real_test_windows_output": "C:\\Users\\sammy\\finance-ui\\counterfactual_data_build\\outputs\\generated_samples\\real_v9_zn_test_windows_unscaled.npy",
+  "window_metadata": "C:\\Users\\sammy\\finance-ui\\counterfactual_data_build\\processed\\windows_risk_signature_v9_zn_yfinance\\window_metadata.csv",
+  "test_window_metadata": "C:\\Users\\sammy\\finance-ui\\counterfactual_data_build\\processed\\windows_risk_signature_v9_zn_yfinance\\test_window_metadata.csv"
+}

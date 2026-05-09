@@ -1,0 +1,45 @@
+{
+  "target_cols": [
+    "CL_log_return",
+    "GC_log_return",
+    "ZN_log_return",
+    "QQQ_log_return",
+    "SPY_log_return"
+  ],
+  "asset_names": [
+    "CL",
+    "GC",
+    "ZN",
+    "QQQ",
+    "SPY"
+  ],
+  "ticker_map": {
+    "CL": "CL=F",
+    "GC": "GC=F",
+    "ZN": "ZN=F",
+    "QQQ": "QQQ",
+    "SPY": "SPY"
+  },
+  "horizon": 30,
+  "source": "yfinance_auto_adjust_close",
+  "start_date": "2015-01-01",
+  "end_date": null,
+  "train_ratio": 0.7,
+  "val_ratio": 0.15,
+  "test_ratio": 0.15000000000000005,
+  "return_mean": [
+    0.0005510073970071971,
+    0.0001805129722924903,
+    -6.842204311396927e-05,
+    0.0005713833961635828,
+    0.0004328076902311295
+  ],
+  "return_std": [
+    0.031135937198996544,
+    0.009307635016739368,
+    0.003196172649040818,
+    0.014318287372589111,
+    0.011766043491661549
+  ],
+  "note": "Windows are unscaled daily log returns. This file records target order and basic training statistics."
+}
