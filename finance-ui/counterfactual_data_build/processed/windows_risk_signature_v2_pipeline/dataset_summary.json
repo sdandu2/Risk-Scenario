@@ -1,0 +1,33 @@
+{
+  "total_windows": 3885,
+  "train_windows": 2719,
+  "validation_windows": 583,
+  "test_windows": 583,
+  "horizon": 30,
+  "num_assets": 6,
+  "num_context_features": 210,
+  "num_full_condition_features": 219,
+  "num_risk_signature_targets": 9,
+  "target_cols": [
+    "CL_log_return",
+    "GC_log_return",
+    "GLD_log_return",
+    "QQQ_log_return",
+    "SPY_log_return",
+    "ZN_log_return"
+  ],
+  "core_risk_score_columns": [
+    "vol_stress_score",
+    "tail_risk_score",
+    "credit_stress_score",
+    "liquidity_stress_score",
+    "rate_shock_score",
+    "inflation_shock_score",
+    "growth_slowdown_score",
+    "risk_off_score",
+    "cross_asset_corr_score",
+    "market_breadth_score",
+    "drawdown_pressure_score",
+    "event_risk_score"
+  ]
+}

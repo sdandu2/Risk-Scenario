@@ -1,0 +1,46 @@
+{
+  "risk_signature_columns": [
+    "target_realized_vol",
+    "target_downside_semivol",
+    "target_max_drawdown_abs",
+    "target_q01_return",
+    "target_q05_return",
+    "target_q95_return",
+    "target_q99_return",
+    "target_downside_probability",
+    "target_avg_abs_correlation"
+  ],
+  "control_loss_columns": [
+    "target_realized_vol",
+    "target_downside_semivol",
+    "target_max_drawdown_abs",
+    "target_q05_return",
+    "target_avg_abs_correlation"
+  ],
+  "risk_signature_mean": [
+    0.012690728530287743,
+    0.009005214087665081,
+    0.12615454196929932,
+    -0.035376958549022675,
+    -0.020049145445227623,
+    0.01897311955690384,
+    0.03399716690182686,
+    0.45866817235946655,
+    0.3692924380302429
+  ],
+  "risk_signature_std": [
+    0.007332004606723785,
+    0.005301640368998051,
+    0.10667634010314941,
+    0.022033199667930603,
+    0.01123037189245224,
+    0.009341518394649029,
+    0.025500206276774406,
+    0.04869905859231949,
+    0.09885182231664658
+  ],
+  "source_condition_dim": 180,
+  "risk_signature_dim": 9,
+  "expanded_condition_dim": 189,
+  "note": "Risk signature is computed from each target return window and appended as a controllable scenario target."
+}

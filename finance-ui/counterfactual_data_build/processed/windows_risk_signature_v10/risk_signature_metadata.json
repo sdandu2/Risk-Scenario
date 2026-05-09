@@ -1,0 +1,63 @@
+{
+  "risk_signature_columns": [
+    "target_realized_vol",
+    "target_downside_semivol",
+    "target_max_drawdown_abs",
+    "target_q01_return",
+    "target_q05_return",
+    "target_q95_return",
+    "target_q99_return",
+    "target_downside_probability",
+    "target_avg_abs_correlation"
+  ],
+  "control_loss_columns": [
+    "target_realized_vol",
+    "target_downside_semivol",
+    "target_max_drawdown_abs",
+    "target_q01_return",
+    "target_q05_return",
+    "target_q95_return",
+    "target_q99_return",
+    "target_downside_probability",
+    "target_avg_abs_correlation"
+  ],
+  "risk_transforms": {
+    "target_realized_vol": "log_positive",
+    "target_downside_semivol": "log_positive",
+    "target_max_drawdown_abs": "log_positive",
+    "target_q01_return": "signed_log",
+    "target_q05_return": "signed_log",
+    "target_q95_return": "signed_log",
+    "target_q99_return": "signed_log",
+    "target_downside_probability": "logit_probability",
+    "target_avg_abs_correlation": "fisher_correlation"
+  },
+  "risk_signature_mean": [
+    -4.457160472869873,
+    -4.811165809631348,
+    -2.2795326709747314,
+    -0.034553080797195435,
+    -0.019791852682828903,
+    0.018754296004772186,
+    0.03315059095621109,
+    -0.16731496155261993,
+    0.39314591884613037
+  ],
+  "risk_signature_std": [
+    0.381959468126297,
+    0.41596856713294983,
+    0.6072644591331482,
+    0.020302433520555496,
+    0.010784957557916641,
+    0.009028945118188858,
+    0.02328830398619175,
+    0.19786904752254486,
+    0.12028085440397263
+  ],
+  "source_condition_dim": 180,
+  "risk_signature_dim": 9,
+  "expanded_condition_dim": 189,
+  "note": "v10 continues from v9 best-control and trains the adapter with weighted risk-control loss plus adapter-strength validation search.",
+  "version": "windows_risk_signature_v10",
+  "base_version": "windows_risk_signature_v9"
+}
