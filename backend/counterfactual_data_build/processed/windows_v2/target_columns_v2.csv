@@ -1,0 +1,6 @@
+index,target_col
+0,SPY_log_return
+1,QQQ_log_return
+2,GC_log_return
+3,CL_log_return
+4,ZN_log_return
